@@ -16,7 +16,7 @@ import httpx
 import base64 as b64
 from typing import Optional, AsyncIterator
 
-from fastapi import APIRouter, HTTPException, Header, Request
+from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 
 from .anthropic import (
@@ -57,7 +57,22 @@ from .routes import (
     validate_api_key,
 )
 
-router = APIRouter()
+def _require_anthropic_api_key(
+    authorization: Optional[str] = Header(None),
+    x_api_key: Optional[str] = Header(None, alias="x-api-key"),
+) -> None:
+    """校验所有 Anthropic 兼容端点的 Bearer / x-api-key 认证。"""
+    auth_header = (authorization or "").strip()
+    api_key_header = (x_api_key or "").strip()
+    auth = auth_header or (f"Bearer {api_key_header}" if api_key_header else None)
+    if not validate_api_key(auth):
+        raise HTTPException(
+            status_code=401,
+            detail=_anthropic_error_response("invalid api key", "authentication_error"),
+        )
+
+
+router = APIRouter(dependencies=[Depends(_require_anthropic_api_key)])
 
 # ── Anthropic 模型名 → MiMo 内部模型名映射 ──
 # Claude Code CLI 等工具期望 Anthropic 风格的模型名，MiMo 原生名不兼容。
@@ -436,17 +451,8 @@ async def _anthropic_stream_think_wrapper(
 @router.post("/v1/messages")
 async def anthropic_messages(
     request: Request,
-    authorization: Optional[str] = Header(None),
-    x_api_key: Optional[str] = Header(None, alias="x-api-key"),
 ):
     """Anthropic Messages API 兼容端点。"""
-    auth = authorization or (f"Bearer {x_api_key}" if x_api_key else None)
-    if not validate_api_key(auth):
-        raise HTTPException(
-            status_code=401,
-            detail=_anthropic_error_response("invalid api key", "authentication_error"),
-        )
-
     body = await request.json()
     stream = body.get("stream", False)
     model = body.get("model", "mimo-v2.5")
@@ -669,6 +675,14 @@ async def anthropic_count_tokens_ep(request: Request):
         return {"input_tokens": 0, "output_tokens": 0}
 
 
+# ─── /v1/messages/batches (static route must precede /v1/messages/{message_id}) ──
+
+@router.get("/v1/messages/batches")
+async def anthropic_list_batches_ep(status: str = None, limit: int = 20, after_id: str = None):
+    """批量任务列表。"""
+    return _anthropic_list_batches(status, min(limit, 100), after_id)
+
+
 # ─── /v1/messages/{message_id} ──────────────────────────────
 
 @router.get("/v1/messages/{message_id}")
@@ -726,12 +740,6 @@ async def anthropic_create_batch_ep(request: Request):
     import asyncio
     asyncio.create_task(_anthropic_process_batch_requests(batch["id"], _process_one))
     return batch
-
-
-@router.get("/v1/messages/batches")
-async def anthropic_list_batches_ep(status: str = None, limit: int = 20, after_id: str = None):
-    """批量任务列表。"""
-    return _anthropic_list_batches(status, min(limit, 100), after_id)
 
 
 @router.get("/v1/messages/batches/{batch_id}")
